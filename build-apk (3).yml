@@ -1,0 +1,109 @@
+name: Build DraftTech Studio APK
+
+# Cara pakai: upload file .zip proyek ke repo ini (Add file > Upload files).
+# Workflow jalan otomatis, lalu APK muncul di tab "Releases" (dan di Actions > Artifacts).
+on:
+  push:
+    paths:
+      - '**.zip'
+      - '**.ZIP'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Cari & ekstrak ZIP proyek
+        id: prep
+        shell: bash
+        run: |
+          set -e
+          # ZIP yang baru diupload di commit terakhir (cadangan: ZIP terbaru mana pun)
+          ZIP=""
+          if git rev-parse HEAD~1 >/dev/null 2>&1; then
+            ZIP=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD | grep -i '\.zip$' | head -n 1 || true)
+          fi
+          if [ -z "$ZIP" ]; then
+            ZIP=$(find . -type f -iname '*.zip' -not -path './.git/*' -printf '%T@ %p\n' | sort -nr | head -n 1 | cut -d' ' -f2- || true)
+          fi
+          if [ -z "$ZIP" ]; then
+            echo "::error::Tidak ada file .zip di repo. Upload zip proyek Android ke repo ini."
+            exit 1
+          fi
+          echo "ZIP dipakai: $ZIP"
+
+          rm -rf "$RUNNER_TEMP/proj" && mkdir -p "$RUNNER_TEMP/proj"
+          unzip -q -o "$ZIP" -d "$RUNNER_TEMP/proj" -x '__MACOSX/*'
+
+          SETTINGS=$(find "$RUNNER_TEMP/proj" -maxdepth 4 \( -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::settings.gradle tidak ditemukan di dalam zip. Pastikan zip berisi proyek Android lengkap."
+            exit 1
+          fi
+          DIR=$(dirname "$SETTINGS")
+          echo "Folder proyek: $DIR"
+          echo "project_dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "zip_name=$(basename "$ZIP" | sed 's/\.[Zz][Ii][Pp]$//')" >> "$GITHUB_OUTPUT"
+          ls -la "$DIR"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Siapkan APK
+        id: apk
+        shell: bash
+        run: |
+          set -e
+          SRC=$(find "${{ steps.prep.outputs.project_dir }}" -path '*outputs/apk/debug/*.apk' | head -n 1)
+          if [ -z "$SRC" ]; then echo "::error::APK tidak ditemukan"; exit 1; fi
+          NAME="DraftTech-Studio-build-${{ github.run_number }}.apk"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp "$SRC" "$GITHUB_WORKSPACE/out/$NAME"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "path=out/$NAME" >> "$GITHUB_OUTPUT"
+          ls -lh out
+
+      - name: Upload APK (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: DraftTech-Studio-APK
+          path: ${{ steps.apk.outputs.path }}
+
+      - name: Publish ke Releases (unduh langsung dari HP)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: DraftTech Studio build ${{ github.run_number }}
+          body: |
+            APK dibuat otomatis dari `${{ steps.prep.outputs.zip_name }}.zip`
+            Commit: ${{ github.sha }}
+          files: ${{ steps.apk.outputs.path }}
